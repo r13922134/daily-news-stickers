@@ -108,6 +108,20 @@ class BenchmarkTests(unittest.TestCase):
                 benchmark.full_refresh_worker(stub_generator=True)
         self.assertFalse((self.folder / "edition.json").exists())
 
+    @patch.object(benchmark.subprocess, "Popen")
+    def test_post_publish_abort_is_still_a_failure(self, popen):
+        def launch(*args, **kwargs):
+            benchmark.save_worker([{"process_peak_rss_bytes": 123, "validation": {"passed": True}} for _ in range(5)])
+            child = Mock(returncode=-6)
+            child.stdout = iter(["FULL_REFRESH=PASS\nterminate called without an active exception\n"])
+            child.poll.return_value = -6
+            return child
+        popen.side_effect = launch
+        with self.assertRaises(SystemExit):
+            benchmark.run(5, mode="full_refresh")
+        self.assertEqual(benchmark.read_report()["status"], "fail")
+        self.assertEqual(benchmark.read_report()["exit_code"], -6)
+
 
 if __name__ == "__main__":
     unittest.main()

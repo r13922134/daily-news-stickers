@@ -191,8 +191,7 @@ def full_refresh_worker(stub_generator=False):
     with tempfile.TemporaryDirectory(prefix="runner-refresh-", dir=state_parent) as directory:
         service = TimedRefresh(news.Store(directory), generator=stub if stub_generator else None)
         service.trigger(force=True)
-        with service.job:
-            pass
+        service.wait()
         data = service.store.read()
         if service.get_status()["error"] or len(data["stories"]) != 5:
             raise RuntimeError("Production refresh failed; no complete edition published")

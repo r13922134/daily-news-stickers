@@ -13,7 +13,7 @@ from web import create_web
 
 
 def story(i):
-    return {"title_en": f"News {i}", "summary_en": f"Summary {i}", "url": f"https://example.com/{i}", "source": "Example"}
+    return {"title_en": f"News {i}", "summary_en": f"Summary {i}", "url": f"https://example.com/{i}", "source": "Example", "topic": "World"}
 
 
 def snapshot(store, tag="a", day=None):
@@ -210,6 +210,63 @@ class StoreTests(unittest.TestCase):
         service.job.release()
         self.store.publish(snapshot(self.store))
         self.assertFalse(service.trigger())
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_renderer_is_closed_before_publish_and_worker_is_joined(self):
+        closed = []
+
+        def images(stories):
+            try:
+                for _ in stories:
+                    yield Image.new("RGB", (8, 8)), None
+            finally:
+                closed.append(True)
+
+        service = news.RefreshService(self.store)
+        service.images_for = images
+        original_publish = self.store.publish
+
+        def publish(stage):
+            self.assertEqual(closed, [True])
+            original_publish(stage)
+
+        stories = [story(i) for i in range(5)]
+        with patch.object(news, "collect", return_value=stories), patch.object(news, "prepare_stories", return_value=stories), \
+                patch.object(self.store, "publish", side_effect=publish):
+            self.assertTrue(service.trigger(force=True))
+            service.wait()
+        self.assertFalse(service.worker.daemon)
+        self.assertFalse(service.worker.is_alive())
+        self.assertIsNone(service.get_status()["error"])
+        self.assertEqual(len(self.store.read()["stories"]), 5)
+
+    def test_wait_handles_idle_and_joins_existing_worker(self):
+        service = news.RefreshService(self.store)
+        service.wait()
+        service.worker = Mock()
+        service.wait()
+        service.worker.join.assert_called_once_with()
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_renderer_cleanup_failure_retains_old_edition(self):
+        first = snapshot(self.store)
+        self.store.publish(first)
+
+        def images(stories):
+            try:
+                for _ in stories:
+                    yield Image.new("RGB", (8, 8)), None
+            finally:
+                raise RuntimeError("cleanup failed")
+
+        service = news.RefreshService(self.store)
+        service.images_for = images
+        stories = [story(i) for i in range(5)]
+        with patch.object(news, "collect", return_value=stories), patch.object(news, "prepare_stories", return_value=stories):
+            service.trigger(force=True)
+            service.wait()
+        self.assertEqual(self.store.current(), first)
+        self.assertIsNotNone(service.get_status()["error"])
 
 
 class MirrorTests(unittest.TestCase):

@@ -1,6 +1,7 @@
 """Single-user daily news snapshots, optionally mirrored to a private HF dataset."""
 import calendar
 from collections import deque
+from contextlib import closing
 from datetime import datetime
 import hashlib
 import html
@@ -158,6 +159,7 @@ def fetch_article(story):
 
 def prepare_stories(candidates, topics, count=5):
     good, fallback = [], []
+    available_topics = {s["topic"] for s in candidates if s.get("topic") in topics}
     seen_urls, seen_titles = set(), set()
     for story in candidates:
         article = fetch_article(story)
@@ -169,16 +171,10 @@ def prepare_stories(candidates, topics, count=5):
             seen_urls.add(url)
             seen_titles.add(title)
         (good if article["body_extracted"] else fallback).append(article)
-        if len(good) >= count:
+        if len(good) >= count and available_topics <= {s["topic"] for s in good}:
             break
-    buckets = {topic: [s for s in good if s["topic"] == topic] for topic in topics}
-    selected = select_stories(buckets, topics, count)
-    for story in fallback:
-        if len(selected) >= count:
-            break
-        if canonical_url(story["url"]) not in {s["url"] for s in selected} and story["title_en"] not in {s["title_en"] for s in selected}:
-            selected.append(story)
-    return selected
+    buckets = {topic: [s for s in good + fallback if s["topic"] == topic] for topic in topics}
+    return select_stories(buckets, topics, count)
 
 
 def paragraph_parts(paragraph, limit=5000):
@@ -437,6 +433,7 @@ class RefreshService:
         self.status = {"updating": False, "message": "Ready", "error": None,
                        "runtime_id": uuid.uuid4().hex, "runtime_started_at": datetime.now(TZ).isoformat()}
         self.retry_after = 0
+        self.worker = None
 
     def set_status(self, **values):
         with self.status_lock:
@@ -459,8 +456,14 @@ class RefreshService:
         if not self.job.acquire(blocking=False):
             return False
         self.set_status(updating=True, message="Updating… collecting today's news", error=None)
-        threading.Thread(target=self._worker, daemon=True).start()
+        self.worker = threading.Thread(target=self._worker, daemon=False)
+        self.worker.start()
         return True
+
+    def wait(self):
+        worker = self.worker
+        if worker is not None:
+            worker.join()
 
     def _worker(self):
         start = time.perf_counter()
@@ -477,15 +480,15 @@ class RefreshService:
                     time.sleep(7)
                 self.set_status(message=f"Updating… translating article {i + 1} of 5")
                 enriched.append(enrich(story))
-            images = self.images_for(enriched)
-            for i, (story, (white, _)) in enumerate(zip(enriched, images)):
-                self.set_status(message=f"Updating… illustrating story {i + 1} of 5")
-                ident = hashlib.sha256(story["url"].encode()).hexdigest()[:16]
-                story["sticker_validation"] = white.info.get("validation")
-                story["peak_ram_bytes"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
-                story["image"] = f"{ident}.png"
-                white.save(stage / "images" / story["image"])
-                print(f"Story {i + 1}/5 complete; translated={story['translated']}", flush=True)
+            with closing(self.images_for(enriched)) as images:
+                for i, (story, (white, _)) in enumerate(zip(enriched, images)):
+                    self.set_status(message=f"Updating… illustrating story {i + 1} of 5")
+                    ident = hashlib.sha256(story["url"].encode()).hexdigest()[:16]
+                    story["sticker_validation"] = white.info.get("validation")
+                    story["peak_ram_bytes"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+                    story["image"] = f"{ident}.png"
+                    white.save(stage / "images" / story["image"])
+                    print(f"Story {i + 1}/5 complete; translated={story['translated']}", flush=True)
             if today() != day:
                 raise ValueError("Taipei date changed during generation; retry for the new day")
             data = {"date": day, "stories": enriched, "topics": topics,

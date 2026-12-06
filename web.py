@@ -22,7 +22,10 @@ def create_web(service):
         except Exception as exc:
             service.set_status(error=f"Dataset restore unavailable ({type(exc).__name__}); using local state")
         service.trigger()
-        yield
+        try:
+            yield
+        finally:
+            service.wait()
 
     web = FastAPI(title="Daily News Stickers", lifespan=lifespan)
 

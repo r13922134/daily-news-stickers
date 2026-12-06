@@ -97,13 +97,18 @@ The Space's Python/Gradio SDK starts `app.py`, which serves the FastAPI dashboar
 on port 7860. The old `/studio` generator is removed. No login or account setup.
 One process/worker only. HTTP startup is lightweight: model loading happens in
 the serialized background refresh, not before the website becomes available.
+Shutdown waits for the refresh worker; renderer cleanup completes before an
+edition is published.
 
 ## Edition and full articles
 
 Choose fixed topics and save. A refresh collects today's English RSS stories
 using the **Asia/Taipei** date, deduplicates them and tries up to 30 candidates.
-Sources are interleaved within topics; successfully extracted articles take
-priority. Trafilatura extracts the article body with comments/tables excluded.
+Sources are interleaved within topics. Selection spreads across topics with
+today's candidates, preferring extracted articles within each topic rather than
+dropping a topic whose articles need the RSS-summary fallback. Topics without
+today's items cannot be represented. Trafilatura extracts the article body with
+comments/tables excluded.
 Fetches use an identifying user agent, HTTP redirects and 5s connect / 20s read
 timeouts. Google News links are resolved to their publisher first (including
 opaque redirect links). Failed, short or obvious subscription-wall extractions

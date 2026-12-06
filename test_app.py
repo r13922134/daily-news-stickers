@@ -20,6 +20,27 @@ class SiteRendererTests(unittest.TestCase):
             list(app.service.images_for([{"subject": "tower", "url": "https://example.org/story"}]))
             self.assertEqual(batch.call_args.args[0][0][0], "tower")
 
+    def test_dashboard_shutdown_waits_for_refresh(self):
+        with patch.object(app.service.mirror, "restore"), patch.object(app.service, "trigger"), \
+                patch.object(app.service, "wait") as wait:
+            with TestClient(app.application):
+                wait.assert_not_called()
+            wait.assert_called_once_with()
+
+    def test_closing_suspended_production_batch_releases_renderer(self):
+        import sdxl_renderer
+        import stickers
+        image = Image.new("RGB", (8, 8))
+        with patch.object(sdxl_renderer, "reference_embedding"), patch.object(sdxl_renderer, "load_sdxl_renderer"), \
+                patch.object(sdxl_renderer, "release") as release, \
+                patch.object(stickers, "generate_sticker", return_value=(image, image)), \
+                patch("torch.set_num_threads"), patch("torch.get_num_interop_threads", return_value=2):
+            images = generation.generate_stickers([("tower", 42)])
+            list(zip(["tower"], images))
+            release.assert_not_called()
+            images.close()
+            release.assert_called_once_with()
+
     def test_batch_loads_once_and_uses_validated_four_step_path(self):
         import sdxl_renderer
         import stickers

@@ -61,6 +61,38 @@ class ArticleTests(unittest.TestCase):
         self.assertEqual(news.prepare_stories([STORY, good], ["World"], 2), [good, bad])
         self.assertEqual(news.prepare_stories([], ["World"]), [])
 
+    @patch.object(news, "fetch_article", side_effect=lambda story: story)
+    def test_topic_coverage_keeps_summary_when_other_topics_extract(self, fetch):
+        topics = news.DEFAULT_TOPICS
+        candidates = [{**STORY, "topic": topic, "title_en": topic, "url": f"https://example.org/{topic}",
+                       "body_extracted": topic in ("World", "Sports")}
+                      for topic in topics]
+        candidates += [{**STORY, "title_en": f"Extra {i}", "url": f"https://example.org/extra-{i}",
+                        "body_extracted": True} for i in range(5)]
+        selected = news.prepare_stories(candidates, topics)
+        self.assertEqual([s["topic"] for s in selected], topics)
+        self.assertEqual(len(selected), 5)
+
+    @patch.object(news, "fetch_article", side_effect=lambda story: story)
+    def test_extraction_does_not_stop_before_late_topic(self, fetch):
+        candidates = [{**STORY, "title_en": f"World {i}", "url": f"https://example.org/world-{i}",
+                       "body_extracted": True} for i in range(5)]
+        candidates += [{**STORY, "topic": "Science", "title_en": "Science", "url": "https://example.org/science",
+                        "body_extracted": False}]
+        selected = news.prepare_stories(candidates, ["World", "Science"])
+        self.assertEqual([s["topic"] for s in selected[:2]], ["World", "Science"])
+        self.assertEqual(len(selected), 5)
+
+    @patch.object(news, "fetch_article", side_effect=lambda story: story)
+    def test_prefer_extraction_within_topic_and_dedupe_across_topics(self, fetch):
+        candidates = [{**STORY, "body_extracted": False},
+                      {**STORY, "title_en": "Other", "url": "https://example.org/other", "body_extracted": True},
+                      {**STORY, "topic": "Science", "body_extracted": False}]
+        selected = news.prepare_stories(candidates, ["World", "Science"], count=3)
+        self.assertEqual(selected[0]["title_en"], "Other")
+        self.assertEqual(len(selected), 2)
+        self.assertEqual(len({s["url"] for s in selected}), 2)
+
 
 class BodyTranslationTests(unittest.TestCase):
     def test_chunks_preserve_paragraphs_and_bound_long_input(self):
