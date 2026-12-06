@@ -18,6 +18,8 @@ license: mit
 
 # Daily News Stickers
 
+Daily 5 English news stories with vintage SDXL stickers (GitHub Actions benchmark first).
+
 Single-user English news dashboard with precomputed Traditional-Chinese text,
 full article details and vintage stickers. Prepared locally for a future
 `Luke0131/daily-news-stickers` Space; nothing deploys itself.
