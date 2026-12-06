@@ -8,6 +8,7 @@ import time
 
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
+from scipy import ndimage
 
 POSITIVE_TEMPLATE = (
     "Vintage gouache travel illustration, large {subject} in foreground, "
@@ -61,6 +62,35 @@ def vignette_mask(size, seed):
     return Image.fromarray(np.uint8(alpha * 255)).filter(ImageFilter.GaussianBlur(.35))
 
 
+def _components(mask):
+    labels, count = ndimage.label(mask, structure=np.ones((3, 3), dtype=bool))
+    sizes = np.bincount(labels.ravel(), minlength=count + 1)
+    sizes[0] = 0
+    return labels, sizes
+
+
+def _pinholes(mask):
+    holes = ndimage.binary_fill_holes(mask) & ~mask
+    labels, sizes = _components(holes)
+    small = (sizes > 0) & (sizes <= max(4, round(mask.size * .0001)))
+    return small[labels], int(small.sum())
+
+
+def clean_alpha(alpha):
+    """Keep the connected silhouette and its feather; fill only tiny pinholes."""
+    values = np.asarray(alpha.convert("L")).copy()
+    labels, sizes = _components(values > 128)
+    if not sizes.any():
+        return Image.new("L", alpha.size)
+    main = labels == sizes.argmax()
+    pinholes, _ = _pinholes(main)
+    main |= pinholes
+    values[pinholes] = 255
+    feather = (values > 0) & (values <= 128) & ndimage.binary_dilation(main, iterations=3)
+    retained = ndimage.binary_propagation(main, mask=main | feather, structure=np.ones((3, 3), dtype=bool))
+    return Image.fromarray(np.where(retained, values, 0).astype(np.uint8))
+
+
 def organic_edge(image, seed, foreground=None):
     """Return white RGB and transparent RGBA copies with a seeded brushy edge."""
     mask = vignette_mask(image.size, seed)
@@ -68,6 +98,7 @@ def organic_edge(image, seed, foreground=None):
         if foreground.size != image.size:
             raise ValueError("Foreground mask size must match the image")
         mask = ImageChops.lighter(mask, foreground.convert("L"))
+    mask = clean_alpha(mask)
     rgba = image.convert("RGBA")
     rgba.putalpha(mask)
     white = Image.new("RGB", image.size, "white")
@@ -82,11 +113,17 @@ def validate_alpha(alpha, vignette, foreground):
     border = np.concatenate((a[0], a[-1], a[:, 0], a[:, -1]))
     ys, xs = np.where(a)
     fill = float(a.sum() / ((xs.max() - xs.min() + 1) * (ys.max() - ys.min() + 1))) if xs.size else 1.0
+    _, sizes = _components(a)
+    stray_components = max(0, int(np.count_nonzero(sizes)) - 1)
+    _, pinholes = _pinholes(a)
     metrics = dict(border_opaque=float(border.mean()), coverage=float(a.mean()), bbox_fill=fill,
-                   foreground_outside=float((a & f & ~v).mean()), vignette_visible=float((v & ~f).mean()))
+                   foreground_outside=float((a & f & ~v).mean()), vignette_visible=float((v & ~f).mean()),
+                   stray_components=stray_components, stray_pixels=int(sizes.sum() - sizes.max()),
+                   pinholes=pinholes)
     metrics["passed"] = bool(metrics["border_opaque"] <= .02 and .15 < metrics["coverage"] < .75
                              and fill < .88 and metrics["foreground_outside"] >= .012
-                             and metrics["vignette_visible"] >= .06)
+                             and metrics["vignette_visible"] >= .06
+                             and stray_components == 0 and pinholes == 0)
     return metrics
 
 

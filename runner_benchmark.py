@@ -7,6 +7,8 @@ import resource
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parent
@@ -72,12 +74,24 @@ def read_report():
 def write_report(data):
     OUTPUT.mkdir(exist_ok=True)
     temporary = REPORT.with_suffix(".tmp")
-    temporary.write_text(json.dumps(data, indent=2) + "\n")
+    serialized = redact(json.dumps(data, indent=2))
+    temporary.write_text(serialized + "\n")
     temporary.replace(REPORT)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         Path(summary).write_text("# SDXL + IP-Adapter runner benchmark\n\n```json\n" +
-                                 json.dumps(data, indent=2) + "\n```\n")
+                                 serialized + "\n```\n")
+
+
+def redact(value):
+    secret = os.environ.get("GEMINI_API_KEY")
+    return value.replace(secret, "[REDACTED]") if secret else value
+
+
+def save_worker(images):
+    temporary = OUTPUT / "worker.tmp"
+    temporary.write_text(redact(json.dumps(images, indent=2)) + "\n")
+    temporary.replace(OUTPUT / "worker.json")
 
 
 def snapshot(label):
@@ -124,7 +138,7 @@ def worker(count):
                            "validation": white.info.get("validation"),
                            "process_peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
                            "runner_memory": memory()})
-            (OUTPUT / "worker.json").write_text(json.dumps(images, indent=2) + "\n")
+            save_worker(images)
             print(json.dumps(images[-1]), flush=True)
     finally:
         batch.close()
@@ -133,22 +147,102 @@ def worker(count):
         raise RuntimeError("Sticker validator failed or vignette-only fallback was used")
 
 
-def run(count):
+def full_refresh_worker(stub_generator=False):
+    import news_service as news
+
+    def stub(subject, seed):
+        from PIL import Image, ImageDraw
+        import stickers
+        image = Image.new("RGB", (256, 256), "teal")
+        foreground = Image.new("L", image.size)
+        ImageDraw.Draw(foreground).ellipse((100, 12, 156, 230), fill=255)
+        white, rgba = stickers.organic_edge(image, seed, foreground)
+        validation = stickers.validate_alpha(rgba.getchannel("A"), stickers.vignette_mask(image.size, seed), foreground)
+        validation.update(attempts=1, fallback=False, seed=seed)
+        white.info["validation"] = rgba.info["validation"] = validation
+        return white, rgba
+
+    records = []
+
+    class TimedRefresh(news.RefreshService):
+        def images_for(self, stories):
+            images = iter(super().images_for(stories))
+            try:
+                for story in stories:
+                    started = time.perf_counter()
+                    pair = next(images)
+                    story["sticker_seconds"] = round(time.perf_counter() - started, 3)
+                    records.append({"source": story["source"], "extracted": story.get("body_extracted", False),
+                                    "words": len(story.get("body_en", "").split()),
+                                    "translated": story.get("translated", False),
+                                    "body_translated": story.get("body_translated", False),
+                                    "sticker_seconds": story["sticker_seconds"],
+                                    "includes_model_load": len(records) == 0,
+                                    "validation": pair[0].info.get("validation"),
+                                    "process_peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
+                                    "runner_memory": memory()})
+                    save_worker(records)
+                    yield pair
+            finally:
+                images.close()
+
+    state_parent = ROOT / "state"
+    state_parent.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="runner-refresh-", dir=state_parent) as directory:
+        service = TimedRefresh(news.Store(directory), generator=stub if stub_generator else None)
+        service.trigger(force=True)
+        with service.job:
+            pass
+        data = service.store.read()
+        if service.get_status()["error"] or len(data["stories"]) != 5:
+            raise RuntimeError("Production refresh failed; no complete edition published")
+        data["benchmark"] = {"stub_generator": stub_generator,
+                             "gemini": "enabled" if os.environ.get("GEMINI_API_KEY") else "gemini skipped"}
+        (OUTPUT / "edition.json").write_text(redact(json.dumps(data, ensure_ascii=False, indent=2)) + "\n")
+        shutil.copytree(service.store.current() / "images", OUTPUT / "edition-images")
+    if not all(record["validation"] and record["validation"].get("passed") and
+               not record["validation"].get("fallback") for record in records):
+        raise RuntimeError("Published sticker validation failed or fallback used")
+    print(f"FULL_REFRESH=PASS STORIES={len(records)} GEMINI={data['benchmark']['gemini']} STUB_GENERATOR={stub_generator}", flush=True)
+
+
+def run(count, mode="benchmark", stub_generator=False):
+    count = 5 if mode == "full_refresh" else count
     data = read_report()
-    for path in [OUTPUT / "worker.json", *OUTPUT.glob("sticker-*.png")]:
+    for path in [OUTPUT / "worker.json", OUTPUT / "edition.json", *OUTPUT.glob("sticker-*.png")]:
         path.unlink(missing_ok=True)
+    shutil.rmtree(OUTPUT / "edition-images", ignore_errors=True)
     data.pop("error", None)
-    data.update(status="running", count=count, threads=2, process_peak_rss_bytes=0,
-                images=[], runner_peak_used_memory_bytes=0, runner_memory_start=memory(), oom_events_before=oom_events())
+    initial = memory()
+    data.update(status="running", count=count, mode=mode, stub_generator=stub_generator, threads=2, process_peak_rss_bytes=0,
+                gemini="enabled" if mode == "full_refresh" and os.environ.get("GEMINI_API_KEY") else "gemini skipped",
+                images=[], runner_peak_used_memory_bytes=initial["used_bytes"],
+                runner_min_available_memory_bytes=initial["available_bytes"],
+                runner_memory_start=initial, oom_events_before=oom_events())
     write_report(data)
     started = time.perf_counter()
     with (OUTPUT / "worker.log").open("w") as log:
-        child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_worker", "--count", str(count)],
-                                 stdout=log, stderr=subprocess.STDOUT)
+        command = [sys.executable, str(Path(__file__).resolve()), "_worker", "--mode", mode]
+        if mode == "benchmark":
+            command += ["--count", str(count)]
+        if stub_generator:
+            command.append("--stub-generator")
+        child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+        def capture():
+            for line in child.stdout:
+                log.write(redact(line))
+                log.flush()
+
+        reader = threading.Thread(target=capture)
+        reader.start()
         while child.poll() is None:
             data["process_peak_rss_bytes"] = max(data["process_peak_rss_bytes"], process_memory(child.pid))
-            data["runner_peak_used_memory_bytes"] = max(data["runner_peak_used_memory_bytes"], memory()["used_bytes"])
+            current = memory()
+            data["runner_peak_used_memory_bytes"] = max(data["runner_peak_used_memory_bytes"], current["used_bytes"])
+            data["runner_min_available_memory_bytes"] = min(data["runner_min_available_memory_bytes"], current["available_bytes"])
             time.sleep(0.5)
+        reader.join()
     worker_file = OUTPUT / "worker.json"
     data["images"] = json.loads(worker_file.read_text()) if worker_file.exists() else []
     data["process_peak_rss_bytes"] = max([data["process_peak_rss_bytes"]] +
@@ -162,7 +256,7 @@ def run(count):
     elif data["status"] == "fail":
         data["error"] = "Worker failed; inspect worker.log"
     write_report(data)
-    print(json.dumps(data, indent=2), flush=True)
+    print(redact(json.dumps(data, indent=2)), flush=True)
     if data["status"] != "pass":
         print(data["error"], file=sys.stderr, flush=True)
         print("\n".join((OUTPUT / "worker.log").read_text().splitlines()[-40:]), file=sys.stderr, flush=True)
@@ -183,9 +277,13 @@ def main():
     parser.add_argument("action", choices=["snapshot", "download", "run", "_worker", "finalize"])
     parser.add_argument("--label", default="manual")
     parser.add_argument("--count", type=int, choices=range(1, 4), default=3)
+    parser.add_argument("--mode", choices=["benchmark", "full_refresh"], default="benchmark")
+    parser.add_argument("--stub-generator", action="store_true", help="Local full_refresh dry run only; no diffusion")
     args = parser.parse_args()
-    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "GEMINI_API_KEY"):
+    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "REFRESH_TOKEN"):
         os.environ.pop(key, None)
+    if args.mode != "full_refresh" or args.action not in ("run", "_worker"):
+        os.environ.pop("GEMINI_API_KEY", None)
     os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
     OUTPUT.mkdir(exist_ok=True)
     if args.action == "snapshot":
@@ -193,9 +291,12 @@ def main():
     elif args.action == "download":
         download()
     elif args.action == "run":
-        run(args.count)
+        run(args.count, args.mode, args.stub_generator)
     elif args.action == "_worker":
-        worker(args.count)
+        if args.mode == "full_refresh":
+            full_refresh_worker(args.stub_generator)
+        else:
+            worker(args.count)
     else:
         finalize()
 

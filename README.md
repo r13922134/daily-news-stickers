@@ -49,6 +49,30 @@ unless cgroup `oom_kill` counters confirm it. Validation failure/fallback or
 worker failure gives a nonzero job exit. If the entire VM dies, artifact and
 summary finalization cannot be guaranteed; consult the Actions job failure.
 
+Dispatch input `mode` defaults to `benchmark`. Select `full_refresh` for the
+actual production `RefreshService` pipeline: default-topic RSS selection,
+full-body extraction, optional Gemini enrichment/translation, five SDXL+IPA
+stickers, and atomic publication into an isolated temporary store. No HF
+dataset is read or written. The artifact additionally contains `edition.json`
+and `edition-images/`. Each story records extraction/word counts, title/body
+translation status, sticker timing and full validation including fragments.
+The first sticker includes loading the batch renderer. Runner reports include
+peak RSS, peak used/minimum available RAM, OOM counters and disk snapshots.
+
+`GEMINI_API_KEY` is optional and referenced only in the full-refresh execution
+step's environment. That separate job requires manual dispatch on this
+non-fork public repository's `main` branch; no PR or other event can reach it.
+Benchmark mode always strips API credentials. Without the secret, full refresh
+records `gemini skipped` and retains English. Logs and exported JSON redact
+the key; private staging state is outside the artifact directory.
+
+Local full-refresh dry run (real RSS/extraction, stub images, no diffusion):
+
+```sh
+.venv/bin/python runner_benchmark.py run --mode full_refresh --stub-generator
+.venv/bin/python runner_benchmark.py finalize
+```
+
 Local equivalent, using an already installed environment:
 
 ```sh

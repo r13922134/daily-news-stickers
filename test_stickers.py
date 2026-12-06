@@ -25,6 +25,45 @@ class StickerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             stickers.generate_sticker(" ")
 
+    def test_cleanup_removes_detached_islands_and_fills_only_small_holes(self):
+        values = np.zeros((128, 128), dtype=np.uint8)
+        values[25:105, 30:100] = 255
+        values[10:40, 60:70] = 255
+        values[4:7, 4:7] = 255
+        values[111:119, 110:120] = 255
+        values[60, 60] = 0
+        values[70:80, 70:80] = 0
+        values[40:80, 29] = 80
+        cleaned = np.asarray(stickers.clean_alpha(Image.fromarray(values)))
+        self.assertEqual(cleaned[5, 5], 0)
+        self.assertEqual(cleaned[115, 115], 0)
+        self.assertEqual(cleaned[60, 60], 255)
+        self.assertEqual(cleaned[75, 75], 0)
+        self.assertEqual(cleaned[15, 65], 255)
+        self.assertEqual(cleaned[50, 29], 80)
+        self.assertEqual(values[5, 5], 255)
+
+    def test_cleanup_empty_and_soft_only_masks(self):
+        for value in (0, 50):
+            cleaned = stickers.clean_alpha(Image.new("L", (32, 32), value))
+            self.assertIsNone(cleaned.getbbox())
+
+    def test_validator_flags_fragments_and_pinholes(self):
+        from PIL import ImageDraw
+        foreground = Image.new("L", (128, 128))
+        ImageDraw.Draw(foreground).ellipse((48, 8, 80, 118), fill=255)
+        vignette = stickers.vignette_mask(foreground.size, 42)
+        _, rgba = stickers.organic_edge(Image.new("RGB", foreground.size, "teal"), 42, foreground)
+        alpha = rgba.getchannel("A")
+        alpha.putpixel((5, 5), 255)
+        alpha.putpixel((64, 64), 0)
+        result = stickers.validate_alpha(alpha, vignette, foreground)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["stray_components"], 1)
+        self.assertEqual(result["stray_pixels"], 1)
+        self.assertEqual(result["pinholes"], 1)
+        self.assertTrue(stickers.validate_alpha(stickers.clean_alpha(alpha), vignette, foreground)["passed"])
+
     def test_guidance_range(self):
         with self.assertRaises(ValueError):
             stickers.generate_sticker("city", guidance=7)

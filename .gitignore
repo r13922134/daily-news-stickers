@@ -9,6 +9,7 @@ samples*/
 samples*.png
 experiments/
 benchmark-results/
+out/
 .env.*
 *.pem
 *.key

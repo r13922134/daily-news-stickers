@@ -3,6 +3,14 @@ name: SDXL production runner benchmark
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: Fixed-subject benchmark or complete production daily refresh
+        type: choice
+        required: true
+        default: benchmark
+        options:
+          - benchmark
+          - full_refresh
       free_disk:
         description: Remove preinstalled .NET, Android, GHC and CodeQL to reclaim disk
         type: boolean
@@ -13,7 +21,7 @@ permissions:
 
 jobs:
   benchmark:
-    if: ${{ github.event.repository.private == false }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.repository.private == false && inputs.mode == 'benchmark' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -68,6 +76,66 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: sdxl-production-runner-benchmark
+          path: benchmark-results/
+          if-no-files-found: error
+          retention-days: 14
+
+  full_refresh:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'r13922134/daily-news-stickers' && github.event.repository.private == false && github.event.repository.fork == false && github.ref == 'refs/heads/main' && inputs.mode == 'full_refresh' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      HF_TOKEN: ''
+      HUGGING_FACE_HUB_TOKEN: ''
+      PIP_NO_CACHE_DIR: '1'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      NUMBA_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Initial runner resources
+        run: |
+          export HF_HOME="$RUNNER_TEMP/hf-benchmark"
+          echo "HF_HOME=$HF_HOME" >> "$GITHUB_ENV"
+          python3 runner_benchmark.py snapshot --label start
+      - name: Optional disk reclamation
+        if: ${{ inputs.free_disk }}
+        run: |
+          df -B1 /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -B1 /
+          python3 runner_benchmark.py snapshot --label after-cleanup
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install shipping CPU requirements
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --no-cache-dir -r requirements.txt
+      - name: Disk after pip
+        if: always()
+        run: python3 runner_benchmark.py snapshot --label after-pip
+      - name: Download only production public weights anonymously
+        run: .venv/bin/python runner_benchmark.py download
+      - name: Disk after model download
+        if: always()
+        run: python3 runner_benchmark.py snapshot --label after-model-download
+      - name: Production five-story refresh with optional Gemini
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: .venv/bin/python runner_benchmark.py run --mode full_refresh
+      - name: Final JSON and job summary (also on failure)
+        if: always()
+        run: python3 runner_benchmark.py finalize
+      - name: Upload edition, stickers and sanitized diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdxl-production-full-refresh
           path: benchmark-results/
           if-no-files-found: error
           retention-days: 14
